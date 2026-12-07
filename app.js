@@ -1,9 +1,10 @@
-// STORAGE_KEY di-version: naikkan ke v3 agar data/layout lama dari localStorage (yang bisa
+// STORAGE_KEY di-version: naikkan ke v4 agar data/layout lama dari localStorage (yang bisa
 // membuat halaman tampak "tidak berubah" saat kode sudah diperbarui) dibuang dan memakai yang baru.
-const STORAGE_KEY = "nusalab-state-v3";
+const STORAGE_KEY = "nusalab-state-v4";
 // Daftar halaman valid. Dipakai untuk memvalidasi activePage yang disimpan di localStorage
 // dari versi lama, supaya halaman yang sudah tidak ada tidak membuat render rusak.
-const VALID_PAGES = ["dashboard", "profile", "schedule", "calendar", "history", "borrow", "notifications", "requests", "maintenance", "analytics"];
+// "rooms" = halaman Kelola Ruangan khusus admin (mendaftarkan ruangan/lab baru).
+const VALID_PAGES = ["dashboard", "profile", "schedule", "calendar", "history", "borrow", "notifications", "requests", "maintenance", "rooms", "analytics"];
 const SUPABASE_URL = "https://yevzkzhxrpljptkfnvtf.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_c9wUerlNBiDlx7mLZtx4DQ_t9Es8Vz6";
 // Buat klien Supabase. Dibungkus try/catch supaya error di sini (mis. halaman
@@ -24,7 +25,7 @@ let authListenerReady = false;
 
 // Penanda versi di console. Berguna untuk memastikan browser benar-benar memuat app.js terbaru
 // (bukan dari cache). Cocokkan dengan angka ?v= di index.html.
-console.info("[NusaLab] app.js v5 — jika angka ini tidak muncul, browser masih memakai app.js lama. Hard refresh (Ctrl+Shift+R) atau ganti ?v= di index.html.");
+console.info("[NusaLab] app.js v6 — jika angka ini tidak muncul, browser masih memakai app.js lama. Hard refresh (Ctrl+Shift+R) atau ganti ?v= di index.html.");
 
 const icons = {
   lab: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 2v6l-5 9a3 3 0 0 0 2.6 4.5h8.8A3 3 0 0 0 19 17L14 8V2"/><path d="M8 2h8"/><path d="M7 16h10"/></svg>',
@@ -47,7 +48,9 @@ const icons = {
   send: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/></svg>',
   printer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 14h12v8H6z"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 15H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
-  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>'
+  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+  room: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 21V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v16"/><path d="M2 21h20"/><path d="M9 21v-6h6v6"/><path d="M8 9h2M14 9h2"/></svg>',
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/></svg>'
 };
 
 const initialState = {
@@ -95,9 +98,9 @@ const initialState = {
     }
   ],
   labs: [
-    { id: "lab-hardware", name: "Lab Hardware", code: "HW", capacity: 33, location: "Gedung A Lt. 4", status: "available" },
-    { id: "lab-software", name: "Lab Software", code: "SW", capacity: 37, location: "Gedung A Lt. 4", status: "available" },
-    { id: "lab-a4", name: "A4 Ruang Kelas", code: "A4", capacity: 33, location: "Gedung A Lt. 4", status: "available" }
+    { id: "lab-hardware", name: "Lab Hardware", code: "HW", capacity: 33, location: "Gedung A Lt. 4", status: "available", facilities: "Komputer, proyektor, whiteboard" },
+    { id: "lab-software", name: "Lab Software", code: "SW", capacity: 37, location: "Gedung A Lt. 4", status: "available", facilities: "Komputer, internet, proyektor" },
+    { id: "lab-a4", name: "A4 Ruang Kelas", code: "A4", capacity: 33, location: "Gedung A Lt. 4", status: "available", facilities: "Proyektor, whiteboard, kursi" }
   ],
   bookings: [
     {
@@ -465,7 +468,8 @@ async function loadRemoteState(options = {}) {
     code: lab.code,
     capacity: lab.capacity,
     location: lab.location,
-    status: lab.status
+    status: lab.status,
+    facilities: lab.facilities || ""
   }));
   state.bookings = (bookingsResult.data || []).map(mapBooking);
   state.maintenance = (maintenanceResult.data || []).map(mapMaintenance);
@@ -678,6 +682,17 @@ function overlaps(aStart, aEnd, bStart, bEnd) {
 }
 
 function checkAvailability(labId, date, start, end, ignoreId) {
+  // Status dari konfigurasi ruangan (diatur admin di menu Kelola Ruangan)
+  // juga ikut menentukan ketersediaan, bukan hanya jadwal maintenance harian.
+  const lab = state.labs.find((item) => item.id === labId);
+  if (lab?.status === "maintenance") {
+    return {
+      available: false,
+      labMaintenance: true,
+      bookingConflict: false,
+      maintenanceConflict: false
+    };
+  }
   const bookingConflict = state.bookings.some((booking) => {
     if (booking.id === ignoreId || booking.labId !== labId || booking.date !== date) return false;
     if (!["pending", "approved"].includes(booking.status)) return false;
@@ -1455,6 +1470,307 @@ async function removeMaintenance(id) {
   }
 }
 
+/* ===== Kelola Ruangan (khusus admin) ===== */
+// Ruangan baru disimpan ke tabel public.labs yang dipakai bersama oleh form
+// peminjaman, kalender, maintenance, dan analitik. Setelah disimpan & data
+// di-refresh, ruangan tersebut otomatis menjadi pilihan lab bagi user.
+
+function roomSlug(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "ruang";
+}
+
+function roomIdFromCode(code, currentId = "") {
+  if (currentId) return currentId;
+  const base = `lab-${roomSlug(code)}`;
+  if (!state.labs.some((lab) => lab.id === base)) return base;
+  return `${base}-${Date.now().toString(36)}`;
+}
+
+function readRoomForm(form, currentId = "") {
+  const name = String(form.get("name") || "").trim();
+  const code = String(form.get("code") || "").trim().toUpperCase().replace(/\s+/g, "");
+  const capacity = Number(form.get("capacity"));
+  const location = String(form.get("location") || "").trim();
+  const status = form.get("status") === "maintenance" ? "maintenance" : "available";
+  const facilities = String(form.get("facilities") || "").trim();
+
+  if (!name) return { error: "Nama ruangan belum diisi." };
+  if (!code) return { error: "Kode ruangan belum diisi." };
+  if (!/^[A-Z0-9-]{1,12}$/.test(code)) {
+    return { error: "Kode ruangan maksimal 12 karakter dan hanya boleh huruf, angka, atau tanda hubung." };
+  }
+  if (state.labs.some((lab) => lab.code.toUpperCase() === code && lab.id !== currentId)) {
+    return { error: `Kode ${code} sudah dipakai ruangan lain.` };
+  }
+  if (!Number.isInteger(capacity) || capacity <= 0) {
+    return { error: "Kapasitas harus angka bulat lebih dari 0." };
+  }
+  if (!location) return { error: "Lokasi ruangan belum diisi." };
+
+  return { payload: { name, code, capacity, location, status, facilities } };
+}
+
+function roomErrorText(error) {
+  const message = String(error?.message || error || "");
+  if (/duplicate key|unique constraint|labs_code_key/i.test(message)) {
+    return "Kode ruangan sudah dipakai. Pilih kode lain lalu simpan lagi.";
+  }
+  return message || "Periksa konfigurasi ruangan lalu coba lagi.";
+}
+
+// Fallback: jika migrasi kolom facilities belum dijalankan di Supabase,
+// ruangan tetap tersimpan tanpa field fasilitas (kolom wajib lainnya tetap ada).
+async function writeRoom(room, mode) {
+  const client = requireSupabase();
+  const run = (record) => mode === "create"
+    ? client.from("labs").insert(record).select("*").single()
+    : client.from("labs").update(record).eq("id", room.id).select("*").single();
+
+  let result = await run(room);
+  if (result.error && /facilit/i.test(String(result.error.message || ""))) {
+    const { facilities, ...legacy } = room;
+    result = await run(legacy);
+  }
+  if (result.error) throw result.error;
+  return result.data;
+}
+
+async function saveRoom(event) {
+  event.preventDefault();
+  const { payload, error } = readRoomForm(event.currentTarget);
+  if (error) {
+    setToast("Konfigurasi belum lengkap", error, "warning");
+    return;
+  }
+  const room = { id: roomIdFromCode(payload.code), ...payload };
+  try {
+    await writeRoom(room, "create");
+    await loadRemoteState();
+    render();
+    setToast(
+      "Ruangan terdaftar",
+      `${room.name} (${room.code}) sekarang bisa dipilih user saat mengajukan peminjaman.`
+    );
+  } catch (error) {
+    setToast("Ruangan gagal disimpan", roomErrorText(error), "error");
+  }
+}
+
+async function updateRoom(event, id) {
+  event.preventDefault();
+  if (!state.labs.some((lab) => lab.id === id)) return;
+  const { payload, error } = readRoomForm(event.currentTarget, id);
+  if (error) {
+    setToast("Konfigurasi belum lengkap", error, "warning");
+    return;
+  }
+  try {
+    await writeRoom({ id, ...payload }, "update");
+    closeModal();
+    await loadRemoteState();
+    render();
+    setToast("Ruangan diperbarui", `Konfigurasi ${payload.name} langsung dipakai di form peminjaman.`);
+  } catch (error) {
+    setToast("Ruangan gagal diperbarui", roomErrorText(error), "error");
+  }
+}
+
+async function removeRoom(id) {
+  const lab = state.labs.find((item) => item.id === id);
+  if (!lab) return;
+  // Jangan hapus ruangan yang masih dipakai: foreign key bookings/maintenance
+  // akan menolak, dan riwayat user jadi tidak bisa menampilkan nama lab.
+  const usedByBookings = state.bookings.some((booking) => booking.labId === id);
+  const usedByMaintenance = state.maintenance.some((item) => item.labId === id);
+  if (usedByBookings || usedByMaintenance) {
+    closeModal();
+    setToast("Ruangan tidak bisa dihapus", "Masih ada peminjaman atau maintenance yang merujuk ruangan ini.", "warning");
+    return;
+  }
+  try {
+    const client = requireSupabase();
+    const { error } = await client.from("labs").delete().eq("id", id);
+    if (error) throw error;
+    closeModal();
+    await loadRemoteState();
+    render();
+    const roomName = lab.name; // toast sudah di-escape saat dirender, jadi tidak di-escape di sini
+    setToast("Ruangan dihapus", `${roomName} tidak lagi muncul di pilihan peminjaman.`);
+  } catch (error) {
+    setToast("Ruangan gagal dihapus", roomErrorText(error), "error");
+  }
+}
+
+function renderRooms() {
+  const total = state.labs.length;
+  const available = state.labs.filter((lab) => lab.status === "available").length;
+  return `
+    <div class="metrics">
+      <div class="metric-card">
+        <div class="metric-top">
+          <div><span>Total ruangan</span><strong>${total}</strong></div>
+          <div class="icon-box">${icon("room")}</div>
+        </div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-top">
+          <div><span>Tersedia dipinjam</span><strong>${available}</strong></div>
+          <div class="icon-box">${icon("check")}</div>
+        </div>
+      </div>
+    </div>
+    <div class="layout-grid">
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>Daftarkan ruangan baru</h2>
+            <p>Setiap konfigurasi langsung dipakai di form peminjaman dan kalender.</p>
+          </div>
+        </div>
+        <div class="section-body">
+          <form class="form-grid" id="roomForm">
+            <label class="field">
+              <span>Nama ruangan</span>
+              <input name="name" required placeholder="Contoh: Lab Multimedia" />
+            </label>
+            <div class="form-grid two">
+              <label class="field">
+                <span>Kode ruangan</span>
+                <input name="code" required maxlength="12" placeholder="Contoh: MM" />
+              </label>
+              <label class="field">
+                <span>Kapasitas</span>
+                <input name="capacity" type="number" min="1" step="1" required placeholder="Contoh: 30" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Lokasi</span>
+              <input name="location" required placeholder="Contoh: Gedung B Lt. 2" />
+            </label>
+            <label class="field">
+              <span>Status ruangan</span>
+              <select name="status">
+                <option value="available">Tersedia dipinjam</option>
+                <option value="maintenance">Maintenance (belum bisa dipinjam)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Fasilitas / konfigurasi lain</span>
+              <textarea name="facilities" placeholder="Contoh: Komputer, proyektor, whiteboard, internet"></textarea>
+            </label>
+            <p class="helper-text">Kode ruangan harus unik. Ruangan baru otomatis muncul sebagai pilihan lab bagi user setelah disimpan.</p>
+            <div class="toolbar"><button class="btn btn-primary" type="submit">${icon("plus")}Simpan ruangan</button></div>
+          </form>
+        </div>
+      </section>
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <h2>Daftar ruangan</h2>
+            <p>Ubah konfigurasi ruangan kapan saja melalui tombol Ubah.</p>
+          </div>
+        </div>
+        <div class="section-body">
+          ${state.labs.length ? `<div class="list">${state.labs.map(renderRoomItem).join("")}</div>` : renderEmpty("room", "Belum ada ruangan terdaftar.")}
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderRoomItem(lab) {
+  return `
+    <article class="item">
+      <div class="item-main">
+        <div class="item-title">
+          ${escapeHtml(lab.name)}
+          <span class="pill info">${escapeHtml(lab.code)}</span>
+          <span class="pill ${lab.status === "maintenance" ? "maintenance" : "approved"}">${lab.status === "maintenance" ? "Maintenance" : "Tersedia"}</span>
+        </div>
+        <div class="item-meta">
+          <span>${escapeHtml(lab.location)}</span>
+          <span>Kapasitas ${lab.capacity} orang</span>
+          ${lab.facilities ? `<span>${escapeHtml(lab.facilities)}</span>` : ""}
+        </div>
+      </div>
+      <div class="row-actions">
+        <button class="btn btn-ghost" data-edit-room="${lab.id}">${icon("edit")}Ubah</button>
+        <button class="btn btn-danger" data-remove-room="${lab.id}">${icon("trash")}Hapus</button>
+      </div>
+    </article>
+  `;
+}
+
+function renderRoomEditModal(id) {
+  const lab = state.labs.find((item) => item.id === id);
+  if (!lab) return "";
+  return modalShell(
+    "Ubah konfigurasi ruangan",
+    `
+      <form class="form-grid" id="roomEditForm" data-room-id="${lab.id}">
+        <label class="field">
+          <span>Nama ruangan</span>
+          <input name="name" required value="${escapeHtml(lab.name)}" />
+        </label>
+        <div class="form-grid two">
+          <label class="field">
+            <span>Kode ruangan</span>
+            <input name="code" required maxlength="12" value="${escapeHtml(lab.code)}" />
+          </label>
+          <label class="field">
+            <span>Kapasitas</span>
+            <input name="capacity" type="number" min="1" step="1" required value="${lab.capacity}" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Lokasi</span>
+          <input name="location" required value="${escapeHtml(lab.location)}" />
+        </label>
+        <label class="field">
+          <span>Status ruangan</span>
+          <select name="status">
+            <option value="available" ${lab.status === "available" ? "selected" : ""}>Tersedia dipinjam</option>
+            <option value="maintenance" ${lab.status === "maintenance" ? "selected" : ""}>Maintenance (belum bisa dipinjam)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Fasilitas / konfigurasi lain</span>
+          <textarea name="facilities" placeholder="Contoh: Komputer, proyektor, whiteboard">${escapeHtml(lab.facilities || "")}</textarea>
+        </label>
+      </form>
+    `,
+    `
+      <button class="btn btn-ghost" data-close-modal>Batal</button>
+      <button class="btn btn-primary" data-update-room="${lab.id}">${icon("check")}Simpan perubahan</button>
+    `
+  );
+}
+
+function renderRoomDeleteModal(id) {
+  const lab = state.labs.find((item) => item.id === id);
+  if (!lab) return "";
+  return modalShell(
+    "Hapus ruangan",
+    `
+      <div class="notice warning">
+        ${icon("x")}
+        <div>
+          <strong>${escapeHtml(lab.name)} (${escapeHtml(lab.code)})</strong>
+          <div>Ruangan yang dihapus tidak bisa dipilih lagi saat mengajukan peminjaman.</div>
+        </div>
+      </div>
+      <p class="helper-text">Ruangan yang masih memiliki peminjaman atau jadwal maintenance tidak bisa dihapus.</p>
+    `,
+    `
+      <button class="btn btn-ghost" data-close-modal>Batal</button>
+      <button class="btn btn-danger" data-remove-room-confirm="${lab.id}">${icon("trash")}Hapus ruangan</button>
+    `
+  );
+}
+
 async function markNotificationsRead() {
   const user = getUser();
   const ids = state.notifications
@@ -1769,6 +2085,7 @@ function renderSidebar(user, isAdmin) {
         ["calendar", "Kalender", "calendar"],
         ["borrow", "Ajukan Peminjaman", "plus"],
         ["maintenance", "Maintenance", "wrench"],
+        ["rooms", "Kelola Ruangan", "room"],
         ["notifications", "Notifikasi", "bell"],
         ["analytics", "Analitik", "chart"]
       ]
@@ -1840,6 +2157,7 @@ function currentPageTitle() {
     notifications: "Notifikasi",
     requests: "Permintaan Peminjaman",
     maintenance: "Maintenance Lab",
+    rooms: "Kelola Ruangan",
     analytics: "Analitik"
   };
   return map[state.activePage] || "Dashboard";
@@ -1872,6 +2190,7 @@ function pageSubtitle() {
     notifications: "",
     requests: "Verifikasi pengajuan user dan kirim keputusan.",
     maintenance: "Atur jadwal perawatan lab agar tidak bentrok dengan peminjaman.",
+    rooms: "Daftarkan ruangan baru dan atur konfigurasinya agar bisa dipilih user.",
     analytics: "Statistik pemakaian lab untuk evaluasi operasional."
   };
   return map[state.activePage] || "";
@@ -1886,7 +2205,10 @@ function pageActions() {
     return `<button class="btn btn-primary" data-page="borrow">${icon("plus")}Peminjaman Baru</button>`;
   }
   if (state.activePage === "dashboard" && state.session.role === "admin") {
-    return `<button class="btn btn-primary" data-page="borrow">${icon("plus")}Peminjaman Baru</button>`;
+    return `
+      <button class="btn btn-primary" data-page="borrow">${icon("plus")}Peminjaman Baru</button>
+      <button class="btn btn-soft" data-page="rooms">${icon("room")}Kelola Ruangan</button>
+    `;
   }
   if (state.activePage === "calendar" && state.session.role === "user") {
     return `<button class="btn btn-primary" data-page="borrow">${icon("plus")}Ajukan Peminjaman</button>`;
@@ -1922,6 +2244,7 @@ function renderAdminPage() {
     calendar: renderYearCalendar,
     borrow: renderBorrowForm,
     maintenance: renderMaintenance,
+    rooms: renderRooms,
     notifications: renderNotifications,
     analytics: renderAnalytics
   };
@@ -2152,7 +2475,7 @@ function renderBorrowForm() {
               <label class="field">
                 <span>Lab</span>
                 <select name="labId" required>
-                  ${state.labs.map((lab) => `<option value="${lab.id}">${lab.name}</option>`).join("")}
+                  ${state.labs.map((lab) => `<option value="${lab.id}">${escapeHtml(lab.name)}</option>`).join("")}
                 </select>
               </label>
             </div>
@@ -2225,14 +2548,15 @@ function renderAvailabilityPreview(labId, date, start, end) {
   return `
     <div class="availability-panel">
       <div class="availability-row">
-        <strong>${lab.name}</strong>
+        <strong>${escapeHtml(lab.name)}</strong>
         <span class="pill ${result.available ? "approved" : "rejected"}">${result.available ? "Tersedia" : "Bentrok"}</span>
       </div>
       <div class="detail-list">
         ${detailRow("Tanggal", formatDate(date))}
         ${detailRow("Waktu", `${start}-${end}`)}
         ${detailRow("Kapasitas", `${lab.capacity} orang`)}
-        ${detailRow("Lokasi", lab.location)}
+        ${detailRow("Lokasi", escapeHtml(lab.location))}
+        ${lab.facilities ? detailRow("Fasilitas", escapeHtml(lab.facilities)) : ""}
       </div>
       <div class="notice ${result.available ? "success" : "warning"}">
         ${icon(result.available ? "check" : "x")}
@@ -2247,6 +2571,7 @@ function renderAvailabilityPreview(labId, date, start, end) {
 
 function availabilityMessage(result) {
   if (result.available) return "Permintaan akan dikirim ke admin untuk verifikasi.";
+  if (result.labMaintenance) return "Ruangan sedang ditandai maintenance oleh admin dan belum bisa dipinjam.";
   if (result.maintenanceConflict) return "Lab sedang masuk jadwal maintenance pada rentang waktu tersebut.";
   return "Ada peminjaman aktif pada rentang waktu tersebut.";
 }
@@ -2316,7 +2641,7 @@ function renderMaintenance() {
           <form class="form-grid" id="maintenanceForm">
             <label class="field">
               <span>Lab</span>
-              <select name="labId" required>${state.labs.map((lab) => `<option value="${lab.id}">${lab.name}</option>`).join("")}</select>
+              <select name="labId" required>${state.labs.map((lab) => `<option value="${lab.id}">${escapeHtml(lab.name)}</option>`).join("")}</select>
             </label>
             <div class="form-grid two">
               <label class="field">
@@ -2380,10 +2705,10 @@ function renderAnalytics() {
                 ({ lab, total, approved }) => `
                 <div class="item">
                   <div class="item-main">
-                    <div class="item-title">${lab.name}</div>
+                    <div class="item-title">${escapeHtml(lab.name)}</div>
                     <div class="item-meta"><span>${approved} disetujui</span><span>${total} total pengajuan</span></div>
                   </div>
-                  <span class="pill info">${lab.code}</span>
+                  <span class="pill info">${escapeHtml(lab.code)}</span>
                 </div>`
               )
               .join("")}
@@ -2408,7 +2733,7 @@ function renderAnalytics() {
               <span>Lab</span>
               <select data-analytics-lab>
                 <option value="all" ${labId === "all" ? "selected" : ""}>Semua lab</option>
-                ${state.labs.map((lab) => `<option value="${lab.id}" ${labId === lab.id ? "selected" : ""}>${lab.name}</option>`).join("")}
+                ${state.labs.map((lab) => `<option value="${lab.id}" ${labId === lab.id ? "selected" : ""}>${escapeHtml(lab.name)}</option>`).join("")}
               </select>
             </label>
           </div>
@@ -2664,8 +2989,8 @@ function calendarEventsForDate(date) {
         status: statusLabel(booking.status),
         time: timeRange(booking),
         text: isAdmin
-          ? `${booking.start} ${lab.code} - ${booking.requester}`
-          : `${booking.start} ${lab.code} - ${booking.userId === user?.id ? booking.purpose : booking.requester}`
+          ? `${booking.start} ${escapeHtml(lab.code)} - ${booking.requester}`
+          : `${booking.start} ${escapeHtml(lab.code)} - ${booking.userId === user?.id ? booking.purpose : booking.requester}`
       };
     });
   const maintenance = state.maintenance
@@ -2687,7 +3012,7 @@ function calendarEventsForDate(date) {
         end: item.end,
         status: "Maintenance",
         time: timeRange(item),
-        text: `${item.start} ${lab.code} - Maintenance`
+        text: `${item.start} ${escapeHtml(lab.code)} - Maintenance`
       };
     });
   return [...bookings, ...maintenance];
@@ -2754,7 +3079,7 @@ function renderBookingItem(booking) {
     <article class="item">
       <div class="item-main">
         <div class="item-title">
-          ${lab.name}
+          ${escapeHtml(lab.name)}
           <span class="pill ${booking.status}">${statusLabel(booking.status)}</span>
           ${booking.requesterType === "Guest" ? `<span class="pill info">Guest</span>` : ""}
           ${booking.status === "pending" && !availability.available ? `<span class="pill rejected">Ada konflik</span>` : ""}
@@ -2781,7 +3106,7 @@ function renderMaintenanceItem(item) {
     <article class="item">
       <div class="item-main">
         <div class="item-title">
-          ${lab.name}
+          ${escapeHtml(lab.name)}
           <span class="pill maintenance">Maintenance</span>
         </div>
         <div class="item-meta">
@@ -2911,6 +3236,8 @@ function renderModal() {
   if (name === "review") return renderReviewModal(data.id);
   if (name === "cancel") return renderCancelModal(data.id);
   if (name === "letter") return renderLetterModal(data.id);
+  if (name === "roomEdit") return renderRoomEditModal(data.id);
+  if (name === "roomDelete") return renderRoomDeleteModal(data.id);
   return "";
 }
 
@@ -2987,7 +3314,8 @@ function renderDetailModal(id) {
         ${detailRow("Peminjam", booking.requester)}
         ${detailRow("Role peminjam", booking.requesterType)}
         ${booking.guestPhone ? detailRow("Nomor WhatsApp peminjam", booking.guestPhone) : ""}
-        ${detailRow("Lab", lab.name)}
+        ${detailRow("Lab", escapeHtml(lab.name))}
+        ${lab.facilities ? detailRow("Fasilitas lab", escapeHtml(lab.facilities)) : ""}
         ${detailRow("Tanggal", formatDate(booking.date))}
         ${detailRow("Waktu", timeRange(booking))}
         ${detailRow("Tujuan", booking.purpose)}
@@ -3108,12 +3436,12 @@ function renderLetterModal(id) {
         <div class="letter-box">
           <h3>Surat Izin Peminjaman Laboratorium</h3>
           <p>Nomor: ${booking.id}/LAB/NUSA/2026</p>
-          <p>Yang bertanda tangan di bawah ini menyetujui peminjaman <strong>${lab.name}</strong> untuk kegiatan <strong>${booking.purpose}</strong>.</p>
+          <p>Yang bertanda tangan di bawah ini menyetujui peminjaman <strong>${escapeHtml(lab.name)}</strong> untuk kegiatan <strong>${booking.purpose}</strong>.</p>
           <div class="detail-list">
             ${detailRow("Peminjam", booking.requester)}
             ${detailRow("Tanggal", formatDate(booking.date))}
             ${detailRow("Waktu", timeRange(booking))}
-            ${detailRow("Lokasi", lab.location)}
+            ${detailRow("Lokasi", escapeHtml(lab.location))}
             ${detailRow("Catatan admin", booking.adminNote)}
           </div>
           <div class="letter-sign">
@@ -3241,6 +3569,13 @@ function bindApp() {
   });
   document.querySelector("#borrowForm")?.addEventListener("submit", submitBooking);
   document.querySelector("#maintenanceForm")?.addEventListener("submit", saveMaintenance);
+  document.querySelector("#roomForm")?.addEventListener("submit", saveRoom);
+  document.querySelectorAll("[data-edit-room]").forEach((button) => {
+    button.addEventListener("click", () => openModal("roomEdit", { id: button.dataset.editRoom }));
+  });
+  document.querySelectorAll("[data-remove-room]").forEach((button) => {
+    button.addEventListener("click", () => openModal("roomDelete", { id: button.dataset.removeRoom }));
+  });
   document.querySelector("[data-read-notifications]")?.addEventListener("click", markNotificationsRead);
   document.querySelector("[data-check-availability]")?.addEventListener("click", () => {
     const form = document.querySelector("#borrowForm");
@@ -3350,6 +3685,14 @@ function bindModalEvents() {
     if (form.reportValidity()) {
       cancelBooking({ preventDefault() {}, currentTarget: form }, event.currentTarget.dataset.submitCancel);
     }
+  });
+  document.querySelector("[data-update-room]")?.addEventListener("click", (event) => {
+    const form = document.querySelector("#roomEditForm");
+    if (!form || !form.reportValidity()) return;
+    updateRoom({ preventDefault() {}, currentTarget: form }, event.currentTarget.dataset.updateRoom);
+  });
+  document.querySelector("[data-remove-room-confirm]")?.addEventListener("click", (event) => {
+    removeRoom(event.currentTarget.dataset.removeRoomConfirm);
   });
   document.querySelector("[data-print]")?.addEventListener("click", () => window.print());
 }
