@@ -25,7 +25,7 @@ let authListenerReady = false;
 
 // Penanda versi di console. Berguna untuk memastikan browser benar-benar memuat app.js terbaru
 // (bukan dari cache). Cocokkan dengan angka ?v= di index.html.
-console.info("[NusaLab] app.js v6 — jika angka ini tidak muncul, browser masih memakai app.js lama. Hard refresh (Ctrl+Shift+R) atau ganti ?v= di index.html.");
+console.info("[NusaLab] app.js v8 — jika angka ini tidak muncul, browser masih memakai app.js lama. Hard refresh (Ctrl+Shift+R) atau ganti ?v= di index.html.");
 
 const icons = {
   lab: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 2v6l-5 9a3 3 0 0 0 2.6 4.5h8.8A3 3 0 0 0 19 17L14 8V2"/><path d="M8 2h8"/><path d="M7 16h10"/></svg>',
@@ -1518,7 +1518,27 @@ function roomErrorText(error) {
   if (/duplicate key|unique constraint|labs_code_key/i.test(message)) {
     return "Kode ruangan sudah dipakai. Pilih kode lain lalu simpan lagi.";
   }
-  return message || "Periksa konfigurasi ruangan lalu coba lagi.";
+  // Sertakan kode error Supabase agar mudah dilaporkan jika ada masalah RLS/kolom.
+  const code = error?.code ? ` [${error.code}]` : "";
+  return `${message || "Periksa konfigurasi ruangan lalu coba lagi."}${code}`;
+}
+
+// Ruangan yang baru disimpan langsung dimasukkan ke state agar daftar bertambah
+// walau proses ambil ulang data dari Supabase sedang gagal/ lambat.
+function applySavedRoom(room) {
+  state.labs = [
+    ...state.labs.filter((item) => item.id !== room.id),
+    {
+      id: room.id,
+      name: room.name,
+      code: room.code,
+      capacity: Number(room.capacity),
+      location: room.location,
+      status: room.status,
+      facilities: room.facilities || ""
+    }
+  ].sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  render();
 }
 
 // Fallback: jika migrasi kolom facilities belum dijalankan di Supabase,
@@ -1538,16 +1558,24 @@ async function writeRoom(room, mode) {
   return result.data;
 }
 
-async function saveRoom(event) {
+async function saveRoom(event, form = event.currentTarget) {
   event.preventDefault();
-  const { payload, error } = readRoomForm(event.currentTarget);
+  // readRoomForm butuh objek FormData (punya .get), bukan elemen <form>.
+  const { payload, error } = readRoomForm(new FormData(form));
   if (error) {
     setToast("Konfigurasi belum lengkap", error, "warning");
     return;
   }
   const room = { id: roomIdFromCode(payload.code), ...payload };
+  // Feedback instan: tombol berubah saat klik, jadi jelas handler-nya jalan.
+  const submitButton = form.querySelector('[type="submit"]');
+  if (submitButton) {
+    submitButton.disabled = true;
+    submitButton.textContent = "Menyimpan...";
+  }
   try {
-    await writeRoom(room, "create");
+    const saved = await writeRoom(room, "create");
+    if (saved) applySavedRoom(saved);
     await loadRemoteState();
     render();
     setToast(
@@ -1555,25 +1583,28 @@ async function saveRoom(event) {
       `${room.name} (${room.code}) sekarang bisa dipilih user saat mengajukan peminjaman.`
     );
   } catch (error) {
+    console.error("[NusaLab] saveRoom gagal:", error);
     setToast("Ruangan gagal disimpan", roomErrorText(error), "error");
   }
 }
 
-async function updateRoom(event, id) {
+async function updateRoom(event, id, form = event.currentTarget) {
   event.preventDefault();
   if (!state.labs.some((lab) => lab.id === id)) return;
-  const { payload, error } = readRoomForm(event.currentTarget, id);
+  const { payload, error } = readRoomForm(new FormData(form), id);
   if (error) {
     setToast("Konfigurasi belum lengkap", error, "warning");
     return;
   }
   try {
-    await writeRoom({ id, ...payload }, "update");
+    const saved = await writeRoom({ id, ...payload }, "update");
     closeModal();
+    if (saved) applySavedRoom(saved);
     await loadRemoteState();
     render();
     setToast("Ruangan diperbarui", `Konfigurasi ${payload.name} langsung dipakai di form peminjaman.`);
   } catch (error) {
+    console.error("[NusaLab] updateRoom gagal:", error);
     setToast("Ruangan gagal diperbarui", roomErrorText(error), "error");
   }
 }
@@ -3542,6 +3573,61 @@ function bindAuth() {
   document.querySelector("[data-logout]")?.addEventListener("click", signOut);
 }
 
+// Event untuk Kelola Ruangan dipasang sekali pada #app (delegasi), bukan pada
+// elemen di dalamnya. #app tidak pernah diganti saat render(), jadi handler
+// tetap aktif walaupun form/modal dibuat ulang berkali-kali.
+function bindRoomDelegates() {
+  const root = document.querySelector("#app");
+  if (!root || root.dataset.roomDelegatesReady === "1") return;
+  root.dataset.roomDelegatesReady = "1";
+
+  root.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!form || form.tagName !== "FORM") return;
+    if (form.id === "roomForm") {
+      console.info("[NusaLab] submit roomForm", new FormData(form));
+      saveRoom(event, form);
+    } else if (form.id === "roomEditForm") {
+      console.info("[NusaLab] submit roomEditForm", form.dataset.roomId);
+      updateRoom(event, form.dataset.roomId, form);
+    }
+  });
+
+  root.addEventListener("click", (event) => {
+    // Kalau validasi bawaan browser menahan submit, tetap beri pesan yang jelas.
+    const saveButton = event.target.closest("#roomForm [type='submit']");
+    if (saveButton) {
+      const form = document.querySelector("#roomForm");
+      if (form && !form.reportValidity()) {
+        setToast("Konfigurasi belum lengkap", "Lengkapi nama, kode, kapasitas, dan lokasi ruangan.", "warning");
+      }
+      return;
+    }
+    const edit = event.target.closest("[data-edit-room]");
+    if (edit) {
+      openModal("roomEdit", { id: edit.dataset.editRoom });
+      return;
+    }
+    const remove = event.target.closest("[data-remove-room]");
+    if (remove) {
+      openModal("roomDelete", { id: remove.dataset.removeRoom });
+      return;
+    }
+    const update = event.target.closest("[data-update-room]");
+    if (update) {
+      const form = document.querySelector("#roomEditForm");
+      if (form && form.reportValidity()) {
+        updateRoom({ preventDefault() {} }, update.dataset.updateRoom, form);
+      }
+      return;
+    }
+    const confirmRemove = event.target.closest("[data-remove-room-confirm]");
+    if (confirmRemove) {
+      removeRoom(confirmRemove.dataset.removeRoomConfirm);
+    }
+  });
+}
+
 function bindApp() {
   document.querySelectorAll("[data-page]").forEach((button) => {
     button.addEventListener("click", () => navigate(button.dataset.page));
@@ -3569,13 +3655,7 @@ function bindApp() {
   });
   document.querySelector("#borrowForm")?.addEventListener("submit", submitBooking);
   document.querySelector("#maintenanceForm")?.addEventListener("submit", saveMaintenance);
-  document.querySelector("#roomForm")?.addEventListener("submit", saveRoom);
-  document.querySelectorAll("[data-edit-room]").forEach((button) => {
-    button.addEventListener("click", () => openModal("roomEdit", { id: button.dataset.editRoom }));
-  });
-  document.querySelectorAll("[data-remove-room]").forEach((button) => {
-    button.addEventListener("click", () => openModal("roomDelete", { id: button.dataset.removeRoom }));
-  });
+  bindRoomDelegates();
   document.querySelector("[data-read-notifications]")?.addEventListener("click", markNotificationsRead);
   document.querySelector("[data-check-availability]")?.addEventListener("click", () => {
     const form = document.querySelector("#borrowForm");
@@ -3686,14 +3766,7 @@ function bindModalEvents() {
       cancelBooking({ preventDefault() {}, currentTarget: form }, event.currentTarget.dataset.submitCancel);
     }
   });
-  document.querySelector("[data-update-room]")?.addEventListener("click", (event) => {
-    const form = document.querySelector("#roomEditForm");
-    if (!form || !form.reportValidity()) return;
-    updateRoom({ preventDefault() {}, currentTarget: form }, event.currentTarget.dataset.updateRoom);
-  });
-  document.querySelector("[data-remove-room-confirm]")?.addEventListener("click", (event) => {
-    removeRoom(event.currentTarget.dataset.removeRoomConfirm);
-  });
+  // Tombol Ubah/Hapus/Simpan ruangan sudah ditangani bindRoomDelegates()
   document.querySelector("[data-print]")?.addEventListener("click", () => window.print());
 }
 
